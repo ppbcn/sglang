@@ -130,7 +130,9 @@ class Session:
                 abort_message = "Streaming sessions do not support offset."
             elif self.req_nodes:
                 assert len(self.req_nodes) == 1
-                _, last_req_node = self.req_nodes.popitem()
+                # Peek (don't pop) the single req_node. req_nodes is updated
+                # only in commit_req after the scheduler validates the request.
+                [last_req_node] = self.req_nodes.values()
                 last_req = last_req_node.req
         elif session_params.replace:
             if session_params.rid is None:
@@ -239,15 +241,26 @@ class Session:
 
         if abort:
             new_req.set_finish_with_abort(abort_message)
-        elif self.streaming:
-            if last_req is not None:
-                last_req.session = None
-            self.req_nodes[req.rid] = SessionReqNode(new_req)
-        else:
+        elif not self.streaming:
             new_req_node = SessionReqNode(new_req, last_req_node)
             self.req_nodes[req.rid] = new_req_node
+        # Streaming sessions: req_nodes is NOT updated here.
+        # The scheduler calls commit_req() after validation passes.
 
         return new_req
+
+    def commit_req(self, new_req):
+        """Commit a validated streaming request into req_nodes.
+
+        Called by the scheduler after all validation passes. Replaces the
+        previous req_node with the new one, maintaining append-only semantics.
+        If the request is aborted before commit, req_nodes stays unchanged.
+        """
+        if self.req_nodes:
+            [prev_node] = self.req_nodes.values()
+            prev_node.req.session = None
+            self.req_nodes.clear()
+        self.req_nodes[new_req.rid] = SessionReqNode(new_req)
 
 
 class SessionController:
@@ -312,7 +325,7 @@ class SessionController:
             )
             return
 
-        # No active request -- safe to release immediately.
+        # No owning request -- safe to release immediately.
         if session.streaming and session.req_nodes:
             req = next(iter(session.req_nodes.values())).req
             req.session = None
