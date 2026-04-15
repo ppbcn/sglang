@@ -61,6 +61,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         num_frames=num_frames,
         fps=fps,
         image_path=request.input_reference,
+        image_path_end=request.input_reference_end,
         output_file_name=request_id,
         seed=request.seed,
         generator_device=request.generator_device,
@@ -147,7 +148,9 @@ async def create_video(
     # multipart/form-data fields (optional; used only when content-type is multipart)
     prompt: Optional[str] = Form(None),
     input_reference: Optional[UploadFile] = File(None),
+    input_reference_end: Optional[UploadFile] = File(None),
     reference_url: Optional[str] = Form(None),
+    reference_url_end: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
     seconds: Optional[int] = Form(None),
     size: Optional[str] = Form(None),
@@ -186,6 +189,20 @@ async def create_video(
                 status_code=400, detail=f"Failed to process image source: {str(e)}"
             )
 
+        # Process end frame image for FLF2V (first-last-frame to video)
+        end_image_sources = merge_image_input_list(input_reference_end, reference_url_end)
+        input_path_end = None
+        if end_image_sources:
+            try:
+                input_path_end = await _save_first_input_image(
+                    end_image_sources, request_id + "_end"
+                )
+            except Exception as e:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Failed to process end frame image: {str(e)}",
+                )
+
         # Parse extra_body JSON (if provided in multipart form) to get fps/num_frames overrides
         extra_from_form: Dict[str, Any] = {}
         if extra_body:
@@ -202,6 +219,7 @@ async def create_video(
         req = VideoGenerationsRequest(
             prompt=prompt,
             input_reference=input_path,
+            input_reference_end=input_path_end,
             model=model,
             seconds=seconds if seconds is not None else 4,
             size=size,
@@ -255,6 +273,18 @@ async def create_video(
                         detail=f"Failed to process image source: {str(e)}",
                     )
                 payload["input_reference"] = input_path
+            # Handle end frame URL for FLF2V
+            if payload.get("reference_url_end"):
+                try:
+                    input_path_end = await _save_first_input_image(
+                        payload.get("reference_url_end"), request_id + "_end"
+                    )
+                except Exception as e:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Failed to process end frame image: {str(e)}",
+                    )
+                payload["input_reference_end"] = input_path_end
             req = VideoGenerationsRequest(**payload)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid request body: {e}")

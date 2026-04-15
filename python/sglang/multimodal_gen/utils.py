@@ -692,7 +692,7 @@ def is_vmoba_available() -> bool:
 
 # adapted from: https://github.com/Wan-Video/Wan2.2/blob/main/wan/utils/utils.py
 def masks_like(
-    tensors, zero=False, generator=None, p=0.2
+    tensors, zero=False, zero_last=False, generator=None, p=0.2
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """
     Generate binary masks for Text-to-Image-to-Video (TI2V) tasks.
@@ -752,6 +752,11 @@ def masks_like(
             for u, v in zip(out1, out2, strict=False):
                 u[:, 0] = torch.zeros_like(u[:, 0])
                 v[:, 0] = torch.zeros_like(v[:, 0])
+
+    if zero_last:
+        for u, v in zip(out1, out2, strict=False):
+            u[:, -1] = torch.zeros_like(u[:, -1])
+            v[:, -1] = torch.zeros_like(v[:, -1])
 
     return out1, out2
 

@@ -301,6 +301,22 @@ class InputValidationStage(PipelineStage):
                 batch, server_args, condition_image_width, condition_image_height
             )
 
+        # FLF2V: load end frame image from image_path_end
+        image_path_end = getattr(batch, "image_path_end", None)
+        if image_path_end is not None:
+            if image_path_end.endswith(".mp4"):
+                end_image = load_video(image_path_end)[0]
+            else:
+                end_image = load_image(image_path_end)
+            # Resize end frame to match the condition image dimensions
+            if batch.condition_image is not None:
+                target = batch.condition_image
+                if isinstance(target, list):
+                    target = target[0]
+                if hasattr(target, "size"):
+                    end_image = end_image.resize(target.size)
+            batch.condition_image_end = end_image
+
         # if height or width is not specified at this point, set default to 720p
         default_height = 720
         default_width = 1280

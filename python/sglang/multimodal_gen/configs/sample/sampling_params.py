@@ -88,6 +88,7 @@ class SamplingParams:
 
     # Image inputs
     image_path: str | list[str] | None = None
+    image_path_end: str | None = None  # End frame image for FLF2V (first-last-frame to video)
 
     # Text inputs
     prompt: str | list[str] | None = None

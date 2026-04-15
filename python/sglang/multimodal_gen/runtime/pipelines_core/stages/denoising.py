@@ -370,44 +370,67 @@ class DenoisingStage(PipelineStage):
         # return StageParallelismType.CFG_PARALLEL if get_global_server_args().enable_cfg_parallel else StageParallelismType.REPLICATED
         return StageParallelismType.REPLICATED
 
-    def _preprocess_latents_for_ti2v(
-        self, latents, target_dtype, batch, server_args: ServerArgs
-    ):
-        # FIXME: should probably move to latent preparation stage, to handle with offload
-        # Wan2.2 TI2V directly replaces the first frame of the latent with
-        # the image latent instead of appending along the channel dim
-        assert batch.image_latent is None, "TI2V task should not have image latents"
-        assert self.vae is not None, "VAE is not provided for TI2V task"
-        self.vae = self.vae.to(batch.condition_image.device)
-        z = self.vae.encode(batch.condition_image).mean.float()
-        if self.vae.device != "cpu" and server_args.vae_cpu_offload:
-            self.vae = self.vae.to("cpu")
+    def _encode_condition_frame(self, image, server_args):
+        """Encode a single condition frame image through VAE and apply normalization."""
+        z = self.vae.encode(image).mean.float()
         if hasattr(self.vae, "shift_factor") and self.vae.shift_factor is not None:
             if isinstance(self.vae.shift_factor, torch.Tensor):
                 z -= self.vae.shift_factor.to(z.device, z.dtype)
             else:
                 z -= self.vae.shift_factor
-
         if isinstance(self.vae.scaling_factor, torch.Tensor):
             z = z * self.vae.scaling_factor.to(z.device, z.dtype)
         else:
             z = z * self.vae.scaling_factor
-        # z: [B, C, 1, H, W]
+        return z
+
+    def _preprocess_latents_for_ti2v(
+        self, latents, target_dtype, batch, server_args: ServerArgs
+    ):
+        # FIXME: should probably move to latent preparation stage, to handle with offload
+        # Wan2.2 TI2V directly replaces the first frame of the latent with
+        # the image latent instead of appending along the channel dim.
+        # FLF2V extension: also replace last frame when condition_image_end is provided.
+        assert batch.image_latent is None, "TI2V task should not have image latents"
+        assert self.vae is not None, "VAE is not provided for TI2V task"
+        self.vae = self.vae.to(batch.condition_image.device)
+
+        # Encode first frame
+        z_first = self._encode_condition_frame(batch.condition_image, server_args)
+
+        # Encode last frame if provided (FLF2V mode)
+        has_end_frame = getattr(batch, "condition_image_end", None) is not None
+        z_last = None
+        if has_end_frame:
+            z_last = self._encode_condition_frame(batch.condition_image_end, server_args)
+
+        if self.vae.device != "cpu" and server_args.vae_cpu_offload:
+            self.vae = self.vae.to("cpu")
+
+        # z_first: [B, C, 1, H, W]
         latent_model_input = latents.to(target_dtype)
         # Keep as [B, C, T, H, W] for proper broadcasting
         assert latent_model_input.ndim == 5
 
         # Create mask with proper shape [B, C, T, H, W]
+        # zero=True sets first frame mask to 0, zero_last sets last frame mask to 0
         latent_for_mask = latent_model_input.squeeze(0)  # [C, T, H, W]
-        _, reserved_frames_masks = masks_like([latent_for_mask], zero=True)
+        _, reserved_frames_masks = masks_like(
+            [latent_for_mask], zero=True, zero_last=has_end_frame
+        )
         reserved_frames_mask = reserved_frames_masks[0].unsqueeze(0)  # [1, C, T, H, W]
 
-        # replace GLOBAL first frame with image - proper broadcasting
-        # z: [B, C, 1, H, W], reserved_frames_mask: [1, C, T, H, W]
-        # Both will broadcast correctly
+        # Build condition tensor: first frame = z_first, last frame = z_last (if FLF2V)
+        # z_condition shape: [B, C, T, H, W] with condition frames filled in
+        z_condition = torch.zeros_like(latent_model_input)
+        z_condition[:, :, :1, :, :] = z_first
+        if z_last is not None:
+            z_condition[:, :, -1:, :, :] = z_last
+
+        # Blend: condition frames preserved, other frames keep noise
         latents = (
             1.0 - reserved_frames_mask
-        ) * z + reserved_frames_mask * latent_model_input
+        ) * z_condition + reserved_frames_mask * latent_model_input
         assert latents.ndim == 5
         latents = latents.to(get_local_torch_device())
         batch.latents = latents
@@ -427,25 +450,32 @@ class DenoisingStage(PipelineStage):
             // (patch_size[1] * patch_size[2])
         )
         seq_len = int(math.ceil(seq_len / get_sp_world_size())) * get_sp_world_size()
-        return seq_len, z, reserved_frames_masks
+        return seq_len, z_condition, reserved_frames_masks
 
     def _postprocess_latents_for_ti2v(self, z, reserved_frames_masks, batch):
         rank_in_sp_group = get_sp_parallel_rank()
         sp_world_size = get_sp_world_size()
 
         if getattr(batch, "did_sp_shard_latents", False):
-            # Shard z (image latent) along time dimension
-            # z shape: [1, C, 1, H, W] - only first frame
-            # Only rank 0 has the first frame after sharding
+            # Shard z along time dimension
             if z.shape[2] == 1:
-                # z is single frame, only rank 0 needs it
+                # z is single frame (original TI2V, first frame only)
+                # Only rank 0 has the first frame after sharding
                 if rank_in_sp_group == 0:
                     z_sp = z
                 else:
-                    # Other ranks don't have the first frame
                     z_sp = None
+            elif z.ndim == 5 and z.shape[2] > 1:
+                # z is z_condition [B, C, T, H, W] (FLF2V mode)
+                # Shard along time dimension so each rank gets its portion
+                time_dim = z.shape[2]
+                if time_dim > 0 and time_dim % sp_world_size == 0:
+                    z_sp = rearrange(
+                        z, "b c (n t) h w -> b c n t h w", n=sp_world_size
+                    ).contiguous()[:, :, rank_in_sp_group, :, :, :]
+                else:
+                    z_sp = z
             else:
-                # Should not happen for TI2V
                 z_sp = z
 
             # Shard reserved_frames_mask along time dimension to match sharded latents
@@ -933,6 +963,28 @@ class DenoisingStage(PipelineStage):
                     ]
                 )
                 timestep = temp_ts.unsqueeze(0).repeat(bsz, 1)
+            elif (
+                get_sp_world_size() > 1
+                and get_sp_parallel_rank() == get_sp_world_size() - 1
+                and reserved_frames_mask is not None
+                and getattr(batch, "condition_image_end", None) is not None
+            ):
+                # FLF2V: Last SP rank has the last frame with timestep=0
+                temp_ts = (
+                    reserved_frames_mask[0][:, ::2, ::2] * t_device_rounded
+                ).flatten()
+                # Pad from front to full local sequence length
+                pad_len = local_seq_len - temp_ts.size(0)
+                if pad_len > 0:
+                    temp_ts = torch.cat(
+                        [
+                            temp_ts.new_ones(pad_len) * t_device_rounded,
+                            temp_ts,
+                        ]
+                    )
+                else:
+                    temp_ts = temp_ts[:local_seq_len]
+                timestep = temp_ts.unsqueeze(0).repeat(bsz, 1)
             else:
                 # Other ranks get a uniform timestep tensor of the correct shape [B, local_seq_len]
                 timestep = t_device.repeat(bsz, local_seq_len)
@@ -944,7 +996,9 @@ class DenoisingStage(PipelineStage):
         self, batch: Req, server_args: ServerArgs, reserved_frames_mask, latents, z
     ):
         """
-        For Wan2.2 ti2v task, global first frame should be replaced with encoded image after each timestep
+        For Wan2.2 ti2v task, condition frames should be replaced with encoded
+        image(s) after each timestep.  When FLF2V is active z is a full
+        z_condition tensor [B, C, T, H, W] with first & last frames filled in.
         """
         should_preprocess_for_wan_ti2v = (
             server_args.pipeline_config.task_type == ModelTaskType.TI2V
@@ -952,18 +1006,13 @@ class DenoisingStage(PipelineStage):
             and type(server_args.pipeline_config) is Wan2_2_TI2V_5B_Config
         )
         if should_preprocess_for_wan_ti2v:
-            # Apply TI2V mask blending with SP-aware z and reserved_frames_mask.
-            # This ensures the first frame is always the condition image after each step.
-            # This is only applied on rank 0, where z is not None.
             if z is not None and reserved_frames_mask is not None:
-                # z: [1, C, 1, H, W]
-                # latents: [1, C, T_local, H, W]
                 # reserved_frames_mask: [C, T_local, H, W]
                 # Unsqueeze mask to [1, C, T_local, H, W] for broadcasting.
-                # z will broadcast along the time dimension.
-                latents = (
-                    1.0 - reserved_frames_mask.unsqueeze(0)
-                ) * z + reserved_frames_mask.unsqueeze(0) * latents
+                mask = reserved_frames_mask.unsqueeze(0)
+                # z may be [B, C, T, H, W] (FLF2V z_condition) or [1, C, 1, H, W] (original TI2V).
+                # Both broadcast correctly against mask.
+                latents = (1.0 - mask) * z + mask * latents
 
         return latents
 

@@ -73,7 +73,9 @@ class VideoResponse(BaseModel):
 class VideoGenerationsRequest(BaseModel):
     prompt: str
     input_reference: Optional[str] = None
+    input_reference_end: Optional[str] = None  # End frame image for FLF2V
     reference_url: Optional[str] = None
+    reference_url_end: Optional[str] = None  # End frame image URL for FLF2V
     model: Optional[str] = None
     seconds: Optional[int] = 4
     size: Optional[str] = ""
